@@ -30,7 +30,7 @@ class QueueWriter:
         pass
 
 
-VIDEO_EXT = (".mp4", ".avi", ".mov", ".mkv", ".mts")
+VIDEO_EXT = (".mp4", ".avi", ".mov", ".mkv", ".mts", ".MP4", ".AVI", ".MOV", ".MKV", ".MTS")
 
 
 class PrefixWriter:
@@ -109,7 +109,7 @@ class App(tk.Tk):
         if kind == "video" and self.v["batch"].get():
             kind = "dir"
         if kind == "video":
-            p = filedialog.askopenfilename(filetypes=[("Video", "*.mp4 *.avi *.mov *.mkv *.mts"), ("All", "*")])
+            p = filedialog.askopenfilename(filetypes=[("Video", "*.mp4 *.avi *.mov *.mkv *.mts *.MP4 *.AVI *.MOV *.MKV *.MTS"), ("All", "*")])
         elif kind == "dir":
             p = filedialog.askdirectory()
         elif kind == "csv":

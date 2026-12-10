@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 out/
 In/
+shrink_video.py

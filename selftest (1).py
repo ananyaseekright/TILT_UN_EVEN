@@ -55,13 +55,16 @@ def read_events(path):
     return [(float(r["t"]), r) for r in csv.DictReader(open(path))]
 
 
-def choose_slots(P, avoid, n, min_flow, spacing=6.0, clear=3.0):
-    """Quiet, moving, non-fallback moments of the video, away from every event/candidate of the original run."""
+def choose_slots(P, avoid, n, min_flow, t_end, spacing=6.0, clear=3.0):
+    """Quiet, moving, non-fallback moments of the video, away from every event/candidate of the original run.
+    Only moments before t_end (the end of the video part that is actually used)."""
     t = P["t"]
     flow = P.get("flow")
     fb = P.get("fb")
+    if P.get("gres") is not None:          # picture detector: speed = scene flow left after removing the camera turn
+        flow, fb, min_flow = P["gres"], None, 0.5     # clearly moving, not at the edge of the low_speed gate (0.35)
     slots = []
-    for t0 in np.arange(8.0, t[-1] - 5.0, 0.5):
+    for t0 in np.arange(8.0, min(t[-1], t_end) - 5.0, 0.5):
         m = (t >= t0 - 2) & (t <= t0 + 3)
         if not m.any():
             continue
@@ -135,11 +138,15 @@ def main():
     P = tp.load_poses(a.poses or os.path.join(base_dir, "poses.csv"))
     base_acc = [t for t, _ in read_events(os.path.join(base_dir, "events_lowpass.csv"))]
     base_rej = [t for t, _ in read_events(os.path.join(base_dir, "events_lowpass_rejected.csv"))]
-    if "ipitch" not in P:
+    if "gpitch" not in P and "ipitch" not in P:
         print("   note: no independent pixel channel in these poses; the pixel check is OFF in this test")
 
     need = (len(PITCH_AMPS) + len(ROLL_AMPS)) * a.reps
-    slots = choose_slots(P, base_acc + base_rej, need, min_flow=0.6)
+    cap = cv2.VideoCapture(a.video)
+    dur = cap.get(cv2.CAP_PROP_FRAME_COUNT) / (cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    cap.release()
+    t_end = min(dur, a.max_seconds) if a.max_seconds else dur
+    slots = choose_slots(P, base_acc + base_rej, need, min_flow=0.6, t_end=t_end)
     if len(slots) < need:
         print(f"   only {len(slots)} quiet moments found (wanted {need}); the test uses fewer jolts, "
               f"so each size has fewer samples")
@@ -206,7 +213,16 @@ def main():
                           if B >= floors[kind] and found.get((kind, B)))
             print(f"  {kind}: all {n_above} added jolts of {floors[kind]:.1f} deg or more were found on this video. "
                   f"Smaller {kind} bumps may be missed."
-                  + ("  (few samples: run again with --reps 3 for a firmer number)" if n_above < 6 else ""))
+                  + ("  (few samples: " + ("run again with --reps 3 for a firmer number)" if a.reps < 3 else "this video has few quiet moments to test in)") if n_above < 6 else ""))
+
+    dirs = {}
+    for kind, t0, A in plan:
+        hit = [r for t, r in acc if abs(t - (t0 + 0.1)) <= MATCH and r.get("first_move")]
+        if hit:
+            dirs.setdefault(kind, []).append(hit[0]["first_move"])
+    for kind, lst in dirs.items():
+        print(f"  {kind}: the injected jolts start nose up / (roll) content turning clockwise; reported first moves: "
+              + ", ".join(f"{m} x{lst.count(m)}" for m in sorted(set(lst))))
 
     plan_t = [t0 + 0.1 for _, t0, _ in plan]
     unexplained = [t for t, r in acc

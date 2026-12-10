@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Tkinter GUI for tilt_pipeline.py - exposes every pipeline option."""
+"""Tkinter GUI for the dashcam jolt detector.
+
+Two methods, chosen at the top of the window:
+  New - visual gyroscope + jolt-shape matching (jolt_gyro.py): reports when each jolt STARTED.
+  Old - visual odometry + baseline removal + z-score peaks (tilt_pipeline.py): every pipeline option is exposed.
+Keep tilt_gui.py, tilt_pipeline.py and jolt_gyro.py in the same folder."""
+import argparse
 import copy
 import csv
 import multiprocessing as mp
@@ -14,6 +20,11 @@ from tkinter import filedialog, messagebox, ttk
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
 import tilt_pipeline as tp
+
+try:
+    import jolt_gyro as jg          # the new method; the GUI still works for the old one without it
+except ImportError:
+    jg = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -66,6 +77,10 @@ def _batch_job(args):
     old = sys.stdout, sys.stderr
     sys.stdout = sys.stderr = PrefixWriter(_BQ, stem)
     try:
+        if getattr(args, "method", "old") == "new":
+            r = jg.run(args.video, args.out, args.fov, args.make_video, args.fresh, args.max_seconds,
+                       args.min_size, args.sigma, log=print)
+            return stem, {"new": len(r["events"])}, ""
         res = tp.run(args)
         return stem, {m: len(ev) for m, (ev, _) in res.items()}, ""
     except Exception as e:
@@ -134,12 +149,48 @@ class App(tk.Tk):
                         variable=self.v["batch"]).pack(anchor="w")
         self._row(g, "Parallel workers", "workers", str(min(4, os.cpu_count() or 1)),
                   tip="Batch mode: how many videos are processed at the same time")
-        self._row(g, "Reuse poses.csv", "poses", "", "csv", tip="Skips the slow pose-extraction step")
         self._row(g, "Output folder", "out", os.path.join(HERE, "out"), "dir")
 
-        # step 1
-        g = ttk.LabelFrame(left, text="1. Pose extraction (visual odometry)", padding=6)
+        # method
+        g = ttk.LabelFrame(left, text="Method", padding=6)
         g.pack(fill="x", pady=4)
+        self._var("method", "new" if jg is not None else "old")
+        ttk.Radiobutton(g, text="New: visual gyroscope + jolt-shape matching (gives the START time)",
+                        value="new", variable=self.v["method"], command=self._switch_method,
+                        state="normal" if jg is not None else "disabled").pack(anchor="w")
+        ttk.Radiobutton(g, text="Old: visual odometry + baseline removal + z-score peaks",
+                        value="old", variable=self.v["method"], command=self._switch_method).pack(anchor="w")
+        if jg is None:
+            ttk.Label(g, text="jolt_gyro.py not found next to tilt_gui.py - the new method is disabled",
+                      foreground="#b00020").pack(anchor="w")
+        self.opt_box = ttk.Frame(left)          # holds the options of the chosen method
+        self.opt_box.pack(fill="x")
+        self.new_box = ttk.Frame(self.opt_box)
+        self.old_box = ttk.Frame(self.opt_box)
+
+        # options of the NEW method
+        g = ttk.LabelFrame(self.new_box, text="New method options", padding=6)
+        g.pack(fill="x", pady=4)
+        self._row(g, "Horizontal FOV (°)", "n_fov", "100",
+                  tip="Camera field of view (VIOFO A229 Pro = 112). Angles scale with it, times do not")
+        self._row(g, "Max seconds", "n_maxsec", "", tip="Only process the first N seconds (blank = all)")
+        self._row(g, "Smallest pitch jolt (°)", "n_min", "", tip="Blank = 1.0. Smaller jolts are not reported")
+        self._row(g, "Significance (sigma)", "n_sigma", "",
+                  tip="Blank = 6. How far above this video's own noise a jolt must be; raise to reduce false alarms")
+        self._var("n_fresh", False, tk.BooleanVar)
+        ttk.Checkbutton(g, text="Measure again (ignore the saved camera rotation)",
+                        variable=self.v["n_fresh"]).pack(anchor="w")
+        ttk.Label(g, justify="left", foreground="#555",
+                  text="The camera turn is measured from every pixel of every frame pair.\n"
+                       "Each jolt is found by fitting a physical jolt shape, which also\n"
+                       "gives the moment it started. Results: Events tab, plots, and the\n"
+                       "files jolts.csv, overview.png, closeups.png in the output folder."
+                  ).pack(anchor="w", pady=(4, 0))
+
+        # step 1
+        g = ttk.LabelFrame(self.old_box, text="1. Pose extraction (visual odometry)", padding=6)
+        g.pack(fill="x", pady=4)
+        self._row(g, "Reuse poses.csv", "poses", "", "csv", tip="Skips the slow pose-extraction step")
         self._row(g, "Horizontal FOV (°)", "fov", "100", tip="Dashcam field of view; wrong value scales angles")
         self._row(g, "Focal length (px)", "fx", "", tip="Full-res focal length; overrides FOV if set")
         self._row(g, "Process width (px)", "width", "640")
@@ -149,7 +200,7 @@ class App(tk.Tk):
         self._row(g, "Min inliers", "min_inliers", "40")
 
         # step 2
-        g = ttk.LabelFrame(left, text="2. Baseline removal", padding=6)
+        g = ttk.LabelFrame(self.old_box, text="2. Baseline removal", padding=6)
         g.pack(fill="x", pady=4)
         r = ttk.Frame(g)
         r.pack(fill="x")
@@ -161,7 +212,7 @@ class App(tk.Tk):
         self._row(g, "Measurement noise r", "r", "0.3", tip="Kalman: higher smooths more (deg)")
 
         # step 3
-        g = ttk.LabelFrame(left, text="3. Event detection", padding=6)
+        g = ttk.LabelFrame(self.old_box, text="3. Event detection", padding=6)
         g.pack(fill="x", pady=4)
         self._row(g, "Z threshold k", "k", "4.0", tip="Robust z-score; raise to reduce false alarms")
         self._row(g, "Roll threshold", "k_roll", "", tip="Blank = use Z threshold k")
@@ -176,21 +227,24 @@ class App(tk.Tk):
         ttk.Checkbutton(r, text="pitch", variable=self.v["use_pitch"]).pack(side="left", padx=6)
 
         # step 4
-        g = ttk.LabelFrame(left, text="4. Validation (optional)", padding=6)
+        g = ttk.LabelFrame(self.old_box, text="4. Validation (optional)", padding=6)
         g.pack(fill="x", pady=4)
         self._row(g, "IMU csv (t,roll,pitch)", "imu", "", "csv")
         self._row(g, "Marked times", "marks", "", "csv", tip="One event time (seconds) per line")
         self._row(g, "Match tolerance (s)", "tol", "0.5")
+
+        g = ttk.LabelFrame(self.old_box, text="Old method output", padding=6)
+        g.pack(fill="x", pady=4)
+        self._var("save_tracking_video", True, tk.BooleanVar)
+        ttk.Checkbutton(g, text="Save 3-panel tracking video (k | k+1 matches | tilt flags)",
+                        variable=self.v["save_tracking_video"]).pack(anchor="w")
+        self._row(g, "Match lines drawn", "match_lines", "40", tip="Max feature-match lines in the tracking video")
 
         g = ttk.LabelFrame(left, text="Output", padding=6)
         g.pack(fill="x", pady=4)
         self._var("save_video", True, tk.BooleanVar)
         ttk.Checkbutton(g, text="Save annotated video (needs the video file)",
                         variable=self.v["save_video"]).pack(anchor="w")
-        self._var("save_tracking_video", True, tk.BooleanVar)
-        ttk.Checkbutton(g, text="Save 3-panel tracking video (k | k+1 matches | tilt flags)",
-                        variable=self.v["save_tracking_video"]).pack(anchor="w")
-        self._row(g, "Match lines drawn", "match_lines", "40", tip="Max feature-match lines in the tracking video")
         self.open_btn = ttk.Button(g, text="Open output folder", command=self.open_out)
         self.open_btn.pack(anchor="w", pady=(4, 0))
 
@@ -218,6 +272,13 @@ class App(tk.Tk):
         self.evf = ttk.Frame(self.nb)
         self.nb.add(self.evf, text="Events")
         self.tree = None
+        self._switch_method()
+
+    def _switch_method(self):
+        new = self.v["method"].get() == "new"
+        self.new_box.pack_forget()
+        self.old_box.pack_forget()
+        (self.new_box if new else self.old_box).pack(fill="x")
 
     # ---- run --------------------------------------------------------------- #
     def _args(self):
@@ -263,9 +324,45 @@ class App(tk.Tk):
         a.workers = num("workers", int, allow_blank=True) or 1   # batch mode only
         return a
 
+    def _args_new(self):
+        if jg is None:
+            raise ValueError("jolt_gyro.py was not found next to tilt_gui.py")
+        g = lambda n: self.v[n].get().strip()
+
+        def num(n, allow_blank=False):
+            s = g(n)
+            if not s:
+                if allow_blank:
+                    return None
+                raise ValueError(f"'{n}' is required")
+            try:
+                return float(s)
+            except ValueError:
+                raise ValueError(f"'{n}' must be a number, got '{s}'")
+
+        batch = self.v["batch"].get()
+        a = argparse.Namespace(method="new")
+        a.video = g("video")
+        if not a.video:
+            raise ValueError("Choose a video")
+        if batch and not os.path.isdir(a.video):
+            raise ValueError("Batch mode: choose a folder of videos")
+        if not batch and not os.path.isfile(a.video):
+            raise ValueError(f"File not found: {a.video}")
+        a.out = g("out") or os.path.join(HERE, "out")
+        a.fov = num("n_fov")
+        a.max_seconds = num("n_maxsec", allow_blank=True)
+        a.min_size = num("n_min", allow_blank=True)
+        a.sigma = num("n_sigma", allow_blank=True)
+        a.fresh = self.v["n_fresh"].get()
+        a.make_video = self.v["save_video"].get()
+        a.workers = int(num("workers", allow_blank=True) or 1)       # batch mode only
+        return a
+
     def start(self):
+        new = self.v["method"].get() == "new"
         try:
-            args = self._args()
+            args = self._args_new() if new else self._args()
         except ValueError as e:
             messagebox.showerror("Invalid input", str(e))
             return
@@ -277,8 +374,8 @@ class App(tk.Tk):
         self.status.config(text="Running…")
         self.bar.start(12)
         self.nb.select(0)
-        self.worker = threading.Thread(target=self._work_batch if self.v["batch"].get() else self._work,
-                                       args=(args,), daemon=True)
+        target = self._work_batch if self.v["batch"].get() else (self._work_new if new else self._work)
+        self.worker = threading.Thread(target=target, args=(args,), daemon=True)
         self.worker.start()
 
     def open_out(self):
@@ -286,7 +383,12 @@ class App(tk.Tk):
         d = self.v["out"].get().strip() or HERE
         os.makedirs(d, exist_ok=True)
         try:
-            subprocess.Popen(["xdg-open", d])
+            if sys.platform.startswith("win"):
+                os.startfile(d)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", d])
+            else:
+                subprocess.Popen(["xdg-open", d])
         except OSError as e:
             messagebox.showerror("Cannot open folder", str(e))
 
@@ -303,6 +405,22 @@ class App(tk.Tk):
         except tp.Cancelled:
             self.q.put(("cancel", None))
         except Exception as e:   # shown to the user instead of dying silently
+            import traceback
+            self.q.put(("log", traceback.format_exc()))
+            self.q.put(("error", str(e)))
+        finally:
+            sys.stdout, sys.stderr = old
+
+    def _work_new(self, args):
+        old = sys.stdout, sys.stderr
+        sys.stdout = sys.stderr = QueueWriter(self.q)
+        try:
+            res = jg.run(args.video, args.out, args.fov, args.make_video, args.fresh, args.max_seconds,
+                         args.min_size, args.sigma, log=print, cancel=tp.CANCEL.is_set)
+            self.q.put(("done_new", res))
+        except jg.Cancelled:
+            self.q.put(("cancel", None))
+        except Exception as e:
             import traceback
             self.q.put(("log", traceback.format_exc()))
             self.q.put(("error", str(e)))
@@ -349,7 +467,7 @@ class App(tk.Tk):
             os.makedirs(args.out, exist_ok=True)
             with open(os.path.join(args.out, "batch_summary.csv"), "w", newline="") as fh:
                 w = csv.writer(fh)
-                w.writerow(["video", "filter", "events", "error"])
+                w.writerow(["video", "method" if getattr(args, "method", "old") == "new" else "filter", "events", "error"])
                 for stem, counts, err in rows:
                     for m, c in (counts or {"": ""}).items():
                         w.writerow([stem, m, c, err])
@@ -373,6 +491,9 @@ class App(tk.Tk):
                 elif kind == "done":
                     self._finish("Done")
                     self._show(data)
+                elif kind == "done_new":
+                    self._finish("Done")
+                    self._show_new(data)
                 elif kind == "status":
                     self.status.config(text=data)
                 elif kind == "batch":
@@ -402,7 +523,7 @@ class App(tk.Tk):
         self.canvases.clear()
 
     def _show_batch(self, rows):
-        cols = ("video", "filter", "events", "status")
+        cols = ("video", "method", "events", "status")
         self.tree = tree = ttk.Treeview(self.evf, columns=cols, show="headings")
         for c, w in zip(cols, (260, 80, 80, 260)):
             tree.heading(c, text=c)
@@ -414,6 +535,35 @@ class App(tk.Tk):
             for m, c in counts.items():
                 tree.insert("", "end", values=(stem, m, c, "ok"))
         self.nb.select(1)
+
+    def _show_new(self, res):
+        cols = ("start (s)", "peak (s)", "axis", "size (°)", "first move", "other axis (°)", "sigma", "confidence")
+        self.tree = tree = ttk.Treeview(self.evf, columns=cols, show="headings")
+        for c, w in zip(cols, (80, 80, 60, 80, 130, 120, 60, 90)):
+            tree.heading(c, text=c)
+            tree.column(c, width=w, anchor="center")
+        sb = ttk.Scrollbar(self.evf, command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        tree.pack(fill="both", expand=True)
+        for e in res["events"]:
+            other = f"{e['pp_other']:.2f} {e['other_cause']}" if e["other_cause"] else ""
+            tree.insert("", "end", values=(f"{e['t']:.2f}", f"{e['t_peak']:.2f}", e["cause"], f"{e['pp']:.2f}",
+                                           e["first_move"], other, f"{e['z']:.0f}", e["confidence"]))
+        for title, fig in (("Plot: overview", res["fig_overview"]), ("Plot: close-ups", res["fig_closeups"])):
+            if fig is None:
+                continue
+            f = ttk.Frame(self.nb)
+            self.nb.add(f, text=title)
+            c = FigureCanvasTkAgg(fig, master=f)
+            NavigationToolbar2Tk(c, f).update()
+            c.get_tk_widget().pack(fill="both", expand=True)
+            c.draw()
+            self.canvases[title] = c
+        self.nb.select(1)
+        self.status.config(text=f"Done: {len(res['events'])} jolts")
+        if res["warnings"]:
+            messagebox.showwarning("Check this video", "\n\n".join(res["warnings"]))
 
     def _show(self, results):
         cols = ("filter", "time (s)", "z-score", "roll (°)", "pitch (°)", "cause")

@@ -1,6 +1,6 @@
 venv/
 __pycache__/
 *.pyc
-out/
-In/
 shrink_video.py
+In/
+out/
